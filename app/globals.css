@@ -1,0 +1,15 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  
+  --color-primary: #004a99;
+  --color-accent: #f07d00;
+  --color-app-bg: #f4f7f9;
+  --color-surface: #ffffff;
+  --color-text-main: #1a1c1e;
+  --color-text-muted: #64748b;
+  --color-border-subtle: #e2e8f0;
+  --color-success: #10b981;
+}
