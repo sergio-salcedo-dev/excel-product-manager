@@ -15,17 +15,21 @@ import {
   ExternalLink,
   Save,
   X,
+  Check,
   Menu,
   Filter,
   SlidersHorizontal,
   ChevronUp,
-  ChevronDown
+  ChevronDown,
+  Sparkles,
+  Bot
 } from 'lucide-react';
 import { ExcelService } from '@/contexts/product/infrastructure/ExcelService';
 import { Product } from '@/contexts/product/domain/Product';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { GoogleGenAI, Type } from "@google/genai";
 
 function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -79,9 +83,12 @@ export default function ProductDashboard() {
   const [isAdding, setIsAdding] = useState(false);
   const [preocResults, setPreocResults] = useState<any[]>([]);
   const [isSearchingPreoc, setIsSearchingPreoc] = useState(false);
+  const [isSearchingAI, setIsSearchingAI] = useState(false);
+  const [searchSource, setSearchSource] = useState<'preoc' | 'ai' | 'cype' | null>(null);
   const [confirmAction, setConfirmAction] = useState<{ title: string; message: string; onConfirm: () => void } | null>(null);
   const [alertInfo, setAlertInfo] = useState<{ title: string; message: string; type: 'success' | 'error' | 'info' } | null>(null);
   const [isInitialized, setIsInitialized] = useState(false);
+  const [selectedResultIndices, setSelectedResultIndices] = useState<number[]>([]);
   
   // Advanced Filter States
   const [minPrice, setMinPrice] = useState<string>('');
@@ -142,9 +149,13 @@ export default function ProductDashboard() {
   }, [products]);
 
   const filteredProducts = useMemo(() => {
+    const searchTerms = searchQuery.toLowerCase().trim().split(/\s+/).filter(t => t.length > 0);
+
     let result = products.filter(p => {
-      const matchesSearch = p.description.toLowerCase().includes(searchQuery.toLowerCase()) || 
-                           p.code.toLowerCase().includes(searchQuery.toLowerCase());
+      const searchableString = `${p.description} ${p.code}`.toLowerCase();
+      const matchesSearch = searchTerms.length === 0 || 
+                           searchTerms.every(term => searchableString.includes(term));
+      
       const matchesCategory = selectedCategory === 'Todas' || p.category === selectedCategory;
       
       const min = minPrice !== '' ? parseFloat(minPrice) : -Infinity;
@@ -276,27 +287,114 @@ export default function ProductDashboard() {
     setCurrentPage(1);
   };
 
-  const searchInPreoc = async () => {
+  const searchInCype = async () => {
     if (!searchQuery) return;
     setIsSearchingPreoc(true);
     setPreocResults([]);
+    setSearchSource(null);
     try {
-      const resp = await fetch(`/api/preoc/search?q=${encodeURIComponent(searchQuery)}`);
-      if (!resp.ok) throw new Error('Query failed');
+      const ai = new GoogleGenAI({ apiKey: process.env.NEXT_PUBLIC_GEMINI_API_KEY });
+      const prompt = `Eres un experto en el Generador de Precios de CYPE (obra nueva). 
+      Busca datos precisos para el siguiente concepto de construcción: "${searchQuery}".
+      Debes devolver un JSON con una lista de productos técnicos que incluyan:
+      - description: Descripción técnica detallada (estilo CYPE).
+      - code: Código de artículo (estilo CYPE, ej: "MTB010").
+      - unit: Unidad de medida (m2, ud, kg, m3, etc).
+      - price: Precio unitario estimado en Euros (numero).
+      - category: Categoría del material.
+
+      Devuelve UNICAMENTE un array JSON con este formato: [{"description": string, "code": string, "unit": string, "price": number, "category": string}]
+      Si no hay resultados, devuelve [].`;
+
+      const response = await ai.models.generateContent({
+        model: "gemini-3-flash-preview",
+        contents: prompt,
+        config: {
+          responseMimeType: "application/json",
+          tools: [{ googleSearch: {} }] // Using grounding for accuracy
+        }
+      });
       
-      const data = await resp.json();
-      console.log('Preoc search results:', data);
-      
-      if (data.found && data.results.length > 0) {
-        setPreocResults(data.results);
-      } else {
-        setAlertInfo({ title: 'Sin Resultados', message: 'No se encontraron resultados específicos en Preoc.es para esta búsqueda.', type: 'info' });
+      const text = response.text;
+      if (!text) {
+        throw new Error('CYPE AI no devolvió texto');
       }
-    } catch (err) {
-      console.error('Preoc search error:', err);
-      setAlertInfo({ title: 'Error de Conexión', message: 'Hubo un problema al conectar con el servicio de búsqueda de Preoc.es.', type: 'error' });
+      
+      const results = JSON.parse(text);
+      if (Array.isArray(results) && results.length > 0) {
+        setPreocResults(results);
+        setSelectedResultIndices(results.map((_: any, i: number) => i));
+        setSearchSource('cype');
+      } else {
+        setAlertInfo({ 
+          title: 'Sin Resultados', 
+          message: 'No se encontraron resultados específicos en el Generador de Precios para esta búsqueda.', 
+          type: 'info' 
+        });
+      }
+    } catch (err: any) {
+      console.error('CYPE search error:', err);
+      setAlertInfo({ 
+        title: 'Error de Búsqueda', 
+        message: 'Hubo un problema al conectar con el Generador de Precios (CYPE). Asegúrate de que la API Key de Gemini esté configurada correctamente.', 
+        type: 'error' 
+      });
     } finally {
       setIsSearchingPreoc(false);
+    }
+  };
+
+  const searchInAI = async () => {
+    if (!searchQuery) return;
+    setIsSearchingAI(true);
+    setPreocResults([]);
+    setSearchSource(null);
+    try {
+      const ai = new GoogleGenAI({ apiKey: process.env.NEXT_PUBLIC_GEMINI_API_KEY });
+      const response = await ai.models.generateContent({
+        model: "gemini-3-flash-preview",
+        contents: `Lista 3-5 productos reales de construcción disponibles en el mercado para la búsqueda: "${searchQuery}". 
+        Devuelve un JSON con este formato: [{"description": string, "code": string, "unit": string, "price": number, "category": string}].
+        Asegúrate de que sean productos reales con nombres técnicos. El código debe ser realista.`,
+        config: {
+          responseMimeType: "application/json",
+          tools: [{ googleSearch: {} }] // Grounding
+        }
+      });
+      
+      const text = response.text;
+      if (!text) {
+        throw new Error('AI no devolvió texto');
+      }
+      const results = JSON.parse(text);
+      if (Array.isArray(results) && results.length > 0) {
+        setPreocResults(results);
+        setSelectedResultIndices(results.map((_: any, i: number) => i));
+        setSearchSource('ai');
+      } else {
+        setAlertInfo({ title: 'AI sin resultados', message: 'El Mercado AI no encontró productos específicos para esta búsqueda.', type: 'info' });
+      }
+    } catch (err) {
+      console.error('AI search error:', err);
+      setAlertInfo({ title: 'Error AI', message: 'No se pudo realizar la búsqueda en el Mercado AI en este momento.', type: 'error' });
+    } finally {
+      setIsSearchingAI(false);
+    }
+  };
+
+  const toggleResultSelection = (index: number) => {
+    setSelectedResultIndices(prev => 
+      prev.includes(index) 
+        ? prev.filter(i => i !== index) 
+        : [...prev, index]
+    );
+  };
+
+  const toggleAllResultsSelection = () => {
+    if (selectedResultIndices.length === preocResults.length) {
+      setSelectedResultIndices([]);
+    } else {
+      setSelectedResultIndices(preocResults.map((_, i) => i));
     }
   };
 
@@ -316,22 +414,26 @@ export default function ProductDashboard() {
 
   const addAllPreocProducts = React.useCallback(() => {
     const timestamp = new Date().getTime();
-    const newProducts: Product[] = preocResults.map((r, i) => ({
+    const selectedResults = preocResults.filter((_, i) => selectedResultIndices.includes(i));
+    
+    if (selectedResults.length === 0) return;
+
+    const newProducts: Product[] = selectedResults.map((r, i) => ({
       id: `preoc-${timestamp}-${i}`,
       ...r,
-      price: parseFloat(r.price)
+      price: typeof r.price === 'string' ? parseFloat(r.price) : r.price
     }));
     
     setProducts(prev => [...newProducts, ...prev]);
     setPreocResults([]);
+    setSelectedResultIndices([]);
     setCurrentPage(1);
-    setSearchQuery('');
     setAlertInfo({ 
-      title: 'Importación Masiva', 
-      message: `${newProducts.length} productos añadidos correctamente desde Preoc.es`, 
+      title: 'Importación Finalizada', 
+      message: `${newProducts.length} productos añadidos correctamente.`, 
       type: 'success' 
     });
-  }, [preocResults]);
+  }, [preocResults, selectedResultIndices]);
 
   const resetFilters = React.useCallback(() => {
     setSearchQuery('');
@@ -557,7 +659,7 @@ export default function ProductDashboard() {
                 
                 {searchQuery && (
                   <button 
-                    onClick={() => setSearchQuery('')}
+                    onClick={() => { setSearchQuery(''); setPreocResults([]); }}
                     className="px-2 text-text-muted hover:text-red-500 transition-colors"
                     title="Limpiar búsqueda"
                   >
@@ -565,13 +667,28 @@ export default function ProductDashboard() {
                   </button>
                 )}
 
-                <button 
-                  onClick={searchInPreoc}
-                  className="bg-primary text-white px-4 md:px-6 flex items-center gap-2 font-semibold text-xs md:text-sm hover:opacity-95 transition-opacity"
-                >
-                  <span className="hidden sm:inline">Buscar en Preoc</span>
-                  <span className="sm:hidden uppercase tracking-wider">Sync</span>
-                </button>
+                <div className="flex shrink-0">
+                  <button 
+                    onClick={searchInCype}
+                    disabled={isSearchingPreoc || isSearchingAI}
+                    className="bg-primary text-white px-3 md:px-5 flex items-center gap-2 font-semibold text-xs md:text-sm hover:opacity-95 transition-opacity disabled:opacity-50 border-r border-white/10"
+                    title="Sincronizar con Generador de Precios"
+                  >
+                    {isSearchingPreoc ? <span className="animate-spin text-[10px]">⌛</span> : <Upload size={14} className="md:inline hidden" />}
+                    <span className="hidden sm:inline">CYPE Precios</span>
+                    <span className="sm:hidden text-[10px]">CYPE</span>
+                  </button>
+                  <button 
+                    onClick={searchInAI}
+                    disabled={isSearchingPreoc || isSearchingAI}
+                    className="bg-accent text-white px-3 md:px-5 flex items-center gap-2 font-semibold text-xs md:text-sm hover:opacity-95 transition-opacity disabled:opacity-50"
+                    title="Buscar con AI Market"
+                  >
+                    {isSearchingAI ? <span className="animate-spin text-[10px]">⌛</span> : <Sparkles size={14} className="md:inline hidden" />}
+                    <span className="hidden sm:inline">Mercado AI</span>
+                    <span className="sm:hidden text-[10px]">AI</span>
+                  </button>
+                </div>
               </div>
               
               <button 
@@ -642,8 +759,10 @@ export default function ProductDashboard() {
                     <tbody className="divide-y divide-border-subtle">
                       {filteredProducts.length === 0 ? (
                         <EmptyState 
-                          searchInPreoc={searchInPreoc} 
+                          searchInCype={searchInCype} 
                           isSearchingPreoc={isSearchingPreoc} 
+                          searchInAI={searchInAI}
+                          isSearchingAI={isSearchingAI}
                           searchQuery={searchQuery} 
                           resetFilters={resetFilters}
                           activeFiltersCount={activeFiltersCount}
@@ -664,8 +783,10 @@ export default function ProductDashboard() {
                     {filteredProducts.length === 0 ? (
                       <div className="p-8">
                         <EmptyState 
-                          searchInPreoc={searchInPreoc} 
+                          searchInCype={searchInCype} 
                           isSearchingPreoc={isSearchingPreoc} 
+                          searchInAI={searchInAI}
+                          isSearchingAI={isSearchingAI}
                           searchQuery={searchQuery}
                           resetFilters={resetFilters}
                           activeFiltersCount={activeFiltersCount}
@@ -737,49 +858,141 @@ export default function ProductDashboard() {
         </div>
       </div>
 
-       {/* Preoc Search Results Modal */}
       {preocResults.length > 0 && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-6 bg-text-main/40 backdrop-blur-[2px]">
-          <div className="bg-white rounded-lg shadow-xl border border-border-subtle w-full max-w-md overflow-hidden">
-            <div className="bg-[#fffbea] border-b border-[#fef3c7] p-5 border-l-4 border-accent">
-                <div className="flex justify-between items-start mb-2">
-                  <h3 className="font-bold text-[#92400e] text-sm">Producto encontrado en Preoc.es</h3>
-                  <button onClick={() => setPreocResults([])} className="text-[#b45309] hover:opacity-70"><X size={18} /></button>
+        <div className="fixed inset-0 z-[100] flex items-center justify-center p-6 bg-text-main/60 backdrop-blur-sm anim-fade-in">
+          <div className="bg-white rounded-xl shadow-2xl border border-border-subtle w-full max-w-md overflow-hidden animate-in zoom-in-95 duration-200">
+              <div className={cn(
+                "p-6 border-b",
+                searchSource === 'ai' ? "bg-accent/5 border-accent/20" : "bg-[#fffbea] border-[#fef3c7]"
+              )}>
+                <div className="flex justify-between items-start mb-4">
+                  <div className="flex items-center gap-3">
+                    {searchSource === 'ai' ? (
+                      <div className="w-10 h-10 bg-accent/20 rounded-lg flex items-center justify-center text-accent">
+                        <Sparkles size={24} />
+                      </div>
+                    ) : (
+                      <div className="w-10 h-10 bg-primary/20 rounded-lg flex items-center justify-center text-primary">
+                        <Upload size={24} />
+                      </div>
+                    )}
+                    <div>
+                      <h3 className="font-bold text-sm uppercase tracking-tight text-text-main">
+                        {searchSource === 'ai' ? 'Mercado AI Sync' : 'CYPE Precios Sync'}
+                      </h3>
+                      <p className="text-[10px] text-text-muted font-medium uppercase tracking-widest opacity-70">
+                        Resultados encontrados
+                      </p>
+                    </div>
+                  </div>
+                  <button onClick={() => { setPreocResults([]); setSearchSource(null); }} className="text-text-muted hover:text-red-500">
+                    <X size={20} />
+                  </button>
                 </div>
-                <p className="text-[#b45309] text-xs leading-relaxed mb-4">
-                  He encontrado los siguientes conceptos. ¿Deseas añadirlos a tu base de datos local?
+                <p className="text-text-main text-xs leading-relaxed">
+                  He encontrado estos conceptos {searchSource === 'ai' ? 'analizando el mercado global' : 'en el Generador de Precios'}. ¿Deseas añadirlos?
                 </p>
-                
+              </div>
+              
+              <div className="p-6">
                 {preocResults.length > 1 && (
+                  <div className="flex items-center justify-between mb-4 px-1">
+                    <label className="flex items-center gap-2 cursor-pointer group">
+                      <div className="relative flex items-center">
+                        <input 
+                          type="checkbox" 
+                          className={cn(
+                            "peer appearance-none w-5 h-5 border-2 border-border-subtle rounded transition-all cursor-pointer",
+                            selectedResultIndices.length === preocResults.length 
+                              ? (searchSource === 'ai' ? "bg-accent border-accent" : "bg-primary border-primary") 
+                              : "bg-transparent"
+                          )}
+                          checked={selectedResultIndices.length === preocResults.length}
+                          onChange={toggleAllResultsSelection}
+                        />
+                        <Check size={14} className="absolute left-0.5 text-white opacity-0 peer-checked:opacity-100 transition-opacity pointer-events-none" />
+                      </div>
+                      <span className="text-[11px] font-bold text-text-muted uppercase tracking-wider group-hover:text-text-main transition-colors">Seleccionar todo</span>
+                    </label>
+                    <span className={cn(
+                      "text-[10px] font-mono font-bold px-2 py-0.5 rounded",
+                      searchSource === 'ai' ? "text-accent bg-accent/10" : "text-primary bg-primary/10"
+                    )}>
+                      {selectedResultIndices.length} / {preocResults.length}
+                    </span>
+                  </div>
+                )}
+
+                {selectedResultIndices.length > 0 && (
                   <button 
                     onClick={addAllPreocProducts}
-                    className="w-full mb-4 bg-accent text-white py-2.5 rounded-md font-bold text-xs uppercase tracking-tight shadow-md hover:opacity-90 transition-opacity flex items-center justify-center gap-2"
+                    className={cn(
+                      "w-full mb-6 py-3 rounded-md font-bold text-xs uppercase tracking-tight shadow-md hover:opacity-90 transition-opacity flex items-center justify-center gap-2 text-white animate-in slide-in-from-top-2 duration-300",
+                      searchSource === 'ai' ? "bg-accent" : "bg-primary"
+                    )}
                   >
                     <Plus size={16} />
-                    Añadir los {preocResults.length} resultados
+                    Añadir {selectedResultIndices.length} {selectedResultIndices.length === 1 ? 'producto' : 'productos'} seleccionados
                   </button>
                 )}
 
-                <div className="space-y-3">
-                  {preocResults.map((r, i) => (
-                    <div key={i} className="bg-white/80 p-3 rounded border border-[#fef3c7] flex justify-between items-center">
-                      <div>
-                        <div className="text-[10px] uppercase font-bold text-text-muted opacity-60">{r.code}</div>
-                        <div className="text-xs font-bold text-text-main">{r.description}</div>
-                        <div className="text-xs font-semibold text-accent mt-0.5">{r.price} € / {r.unit}</div>
-                      </div>
-                      <button 
-                        onClick={() => addPreocProduct(r)}
-                        className="bg-accent text-white px-3 py-1.5 rounded text-[11px] font-bold hover:opacity-90 transition-opacity"
+                <div className="space-y-3 max-h-[40vh] overflow-y-auto pr-1 custom-scrollbar">
+                  {preocResults.map((r, i) => {
+                    const isSelected = selectedResultIndices.includes(i);
+                    return (
+                      <div 
+                        key={i} 
+                        className={cn(
+                          "bg-white p-3 rounded-lg border transition-all flex items-center group cursor-pointer",
+                          isSelected 
+                            ? (searchSource === 'ai' ? "border-accent bg-accent/5 shadow-sm" : "border-primary bg-primary/5 shadow-sm") 
+                            : "border-border-subtle hover:border-slate-300"
+                        )}
+                        onClick={() => toggleResultSelection(i)}
                       >
-                        Añadir
-                      </button>
-                    </div>
-                  ))}
+                        <div className="mr-3 flex items-center">
+                          <div className="relative flex items-center">
+                            <input 
+                              type="checkbox" 
+                              className={cn(
+                                "peer appearance-none w-5 h-5 border-2 rounded transition-all cursor-pointer",
+                                isSelected 
+                                  ? (searchSource === 'ai' ? "bg-accent border-accent" : "bg-primary border-primary") 
+                                  : "border-border-subtle bg-white"
+                              )}
+                              checked={isSelected}
+                              onChange={(e) => { e.stopPropagation(); toggleResultSelection(i); }}
+                            />
+                            <Check size={14} className="absolute left-0.5 text-white opacity-0 peer-checked:opacity-100 transition-opacity pointer-events-none" />
+                          </div>
+                        </div>
+                        <div className="flex-1 min-w-0 pr-4">
+                          <div className="text-[9px] uppercase font-bold text-text-muted opacity-60 mb-0.5 tracking-wider">{r.code}</div>
+                          <div className="text-xs font-bold text-text-main truncate">{r.description}</div>
+                          <div className={cn(
+                            "text-xs font-semibold mt-0.5",
+                            searchSource === 'ai' ? "text-accent" : "text-primary"
+                          )}>
+                            {typeof r.price === 'number' ? r.price.toFixed(2) : r.price} € / {r.unit}
+                          </div>
+                        </div>
+                        <div className="shrink-0 flex items-center">
+                          <div className={cn(
+                            "w-6 h-6 rounded-full flex items-center justify-center text-white transition-all transform",
+                            isSelected 
+                              ? (searchSource === 'ai' ? "bg-accent scale-110 opacity-100" : "bg-primary scale-110 opacity-100") 
+                              : "bg-slate-200 scale-90 opacity-40 group-hover:opacity-60"
+                          )}>
+                            <Check size={14} />
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
-                <div className="mt-4 pt-4 border-t border-[#fef3c7] flex justify-end">
-                   <button onClick={() => setPreocResults([])} className="text-xs font-semibold text-[#d48c0a] hover:underline">
-                    Descartar
+                <div className="mt-6 pt-4 border-t border-border-subtle flex justify-center">
+                   <button onClick={() => { setPreocResults([]); setSearchSource(null); }} className="text-[11px] font-bold text-text-muted hover:text-red-500 transition-colors uppercase tracking-widest">
+                    Descartar todos los resultados
                    </button>
                 </div>
               </div>
@@ -960,31 +1173,43 @@ function SortableHeader({ label, field, sortConfig, onSort, className }: any) {
   );
 }
 
-function EmptyState({ searchInPreoc, isSearchingPreoc, searchQuery, resetFilters, activeFiltersCount, isTable }: any) {
+function EmptyState({ searchInCype, isSearchingPreoc, searchQuery, resetFilters, activeFiltersCount, isTable, searchInAI, isSearchingAI }: any) {
   const content = (
     <div className="flex flex-col items-center gap-4 text-text-muted py-12">
       <AlertCircle size={48} className="opacity-20" />
       <div className="text-center px-4">
         <p className="font-semibold text-text-main">Sin resultados</p>
-        <p className="text-xs max-w-[200px] mx-auto">No hay productos que coincidan con tu búsqueda actual.</p>
+        <p className="text-xs max-w-[200px] mx-auto text-balance">
+          {searchQuery ? `No hay productos locales para "${searchQuery}". Procura sincronizar con fuentes externas.` : 'No hay productos que coincidan con tus filtros.'}
+        </p>
       </div>
-      <div className="flex flex-col gap-2 w-full max-w-[200px]">
+      <div className="flex flex-col gap-2 w-full max-w-[240px]">
         {searchQuery && (
-          <button 
-            onClick={searchInPreoc}
-            disabled={isSearchingPreoc}
-            className="w-full bg-accent text-white px-6 py-2.5 rounded-md font-bold text-[11px] uppercase tracking-wider shadow-md hover:scale-[1.02] active:scale-[0.98] transition-all flex items-center justify-center gap-2"
-          >
-            {isSearchingPreoc ? 'Buscando...' : 'Buscar en Preoc.es'}
-            <ExternalLink size={14} />
-          </button>
+          <>
+            <button 
+              onClick={searchInCype}
+              disabled={isSearchingPreoc || isSearchingAI}
+              className="w-full bg-primary text-white px-6 py-2.5 rounded-md font-bold text-[11px] uppercase tracking-wider shadow-md hover:scale-[1.02] active:scale-[0.98] transition-all flex items-center justify-center gap-2 disabled:opacity-50"
+            >
+              {isSearchingPreoc ? <span className="animate-spin text-[10px]">⌛</span> : <Upload size={14} />}
+              {isSearchingPreoc ? 'Sincronizando CYPE...' : 'Buscar en CYPE Precios'}
+            </button>
+            <button 
+              onClick={searchInAI}
+              disabled={isSearchingPreoc || isSearchingAI}
+              className="w-full bg-accent text-white px-6 py-2.5 rounded-md font-bold text-[11px] uppercase tracking-wider shadow-md hover:scale-[1.02] active:scale-[0.98] transition-all flex items-center justify-center gap-2 disabled:opacity-50"
+            >
+              {isSearchingAI ? <span className="animate-spin text-[10px]">⌛</span> : <Sparkles size={14} />}
+              {isSearchingAI ? 'Consultando AI...' : 'Buscar en Mercado AI'}
+            </button>
+          </>
         )}
         {activeFiltersCount > 0 && (
           <button 
             onClick={resetFilters}
             className="w-full bg-white border border-red-200 text-red-500 px-6 py-2.5 rounded-md font-bold text-[11px] uppercase tracking-wider hover:bg-red-50 transition-all flex items-center justify-center gap-2"
           >
-            Restablecer Filtros
+            Limpiar filtros aplicados
             <X size={14} />
           </button>
         )}
